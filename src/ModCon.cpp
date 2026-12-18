@@ -1,4 +1,4 @@
-// modbam_consensus.cpp
+// ModCon.cpp
 //
 // C++ port of the modbam probability aggregation script.
 // - k-way merge over name-sorted (samtools sort -N) modBAMs from different dorado models
@@ -58,13 +58,14 @@ struct Options {
     std::string model_selftest;
     int min_models = 1;
     int threads = 1;
+    int rep_index = -1;  // -1 == not set by user -> default (pseU: 1, otherwise 0)
     bool include_secondary = false;
 };
 
 static void usage(FILE* fp) {
     std::fprintf(fp,
         "Aggregate modification probabilities from multiple modbam files aligned to the same reference positions\n\n"
-        "Usage: modbam_consensus [options] -o PREFIX -m MOD -f REF.fa in1.bam in2.bam [...]\n\n"
+        "Usage: ModCon [options] -o PREFIX -m MOD -f REF.fa in1.bam in2.bam [...]\n\n"
         "Required:\n"
         "  -o, --output PREFIX        Prefix for the output(s)\n"
         "  -m, --modification MOD     m6A | pseU | m5C\n"
@@ -73,6 +74,9 @@ static void usage(FILE* fp) {
         "  -t, --output-type T        bam | tsv | both [both]\n"
         "      --min-models N         Minimum number of models measuring a position [1]\n"
         "      --method M             stack | median | mean | max | min [stack]\n"
+        "  -r, --rep-index N          0-based index of the input BAM whose read records are written\n"
+        "                             to the output BAM (order of positional args)\n"
+        "                             [default: 1 for pseU, 0 otherwise]\n"
         "      --calibrate FILE       Calibration TSV (col1 = ML byte 0-255, then one column per BAM)\n"
         "      --model_dir DIR        Directory with converted models [<exe dir>/models]\n"
         "      --model_path FILE      Explicit converted model (.json/.ubj)\n"
@@ -93,6 +97,8 @@ static Options parse_args(int argc, char** argv) {
         {"fasta", required_argument, nullptr, 'f'},
         {"output-type", required_argument, nullptr, 't'},
         {"threads", required_argument, nullptr, '@'},
+        {"rep-index", required_argument, nullptr, 'r'},
+        {"representative-index", required_argument, nullptr, 'r'},
         {"min-models", required_argument, nullptr, OPT_MINMODELS},
         {"method", required_argument, nullptr, OPT_METHOD},
         {"calibrate", required_argument, nullptr, OPT_CALIB},
@@ -106,13 +112,22 @@ static Options parse_args(int argc, char** argv) {
         {nullptr, 0, nullptr, 0}};
 
     int c;
-    while ((c = getopt_long(argc, argv, "o:m:f:t:@:h", long_opts, nullptr)) != -1) {
+    while ((c = getopt_long(argc, argv, "o:m:f:t:@:r:h", long_opts, nullptr)) != -1) {
         switch (c) {
             case 'o': o.output = optarg; break;
             case 'm': o.modification = optarg; break;
             case 'f': o.fasta = optarg; break;
             case 't': o.output_type = optarg; break;
             case '@': o.threads = std::max(1, std::atoi(optarg)); break;
+            case 'r': {
+                char* end = nullptr;
+                const long v = std::strtol(optarg, &end, 10);
+                if (end == optarg || *end != '\0' || v < 0 || v > std::numeric_limits<int>::max())
+                    throw std::runtime_error(std::string("--rep-index must be a non-negative integer "
+                                                         "(0-based BAM index), got '") + optarg + "'");
+                o.rep_index = static_cast<int>(v);
+                break;
+            }
             case OPT_MINMODELS: o.min_models = std::atoi(optarg); break;
             case OPT_METHOD: o.method = optarg; break;
             case OPT_CALIB: o.calibrate = optarg; break;
@@ -421,7 +436,7 @@ static std::string resolve_model_path(const Options& o, const char* argv0) {
     }
     const std::string dir = o.model_dir.empty() ? (fs::path(exe_dir(argv0)) / "models").string()
                                                 : o.model_dir;
-    const std::string stem = "XGBoost_model.IVT-M3." + o.modification;
+    const std::string stem = "XGBoost_model." + o.modification;
     for (const char* ext : {".json", ".ubj"}) {
         fs::path p = fs::path(dir) / (stem + ext);
         if (fs::exists(p)) return p.string();
@@ -599,7 +614,7 @@ public:
               htsThreadPool* tp) {
         hdr_ = sam_hdr_dup(tmpl);
         if (!hdr_) throw std::runtime_error("cannot duplicate BAM header");
-        sam_hdr_add_pg(hdr_, "modbam_consensus", "VN", "1.0", "CL", cmdline.c_str(), nullptr);
+        sam_hdr_add_pg(hdr_, "ModCon", "VN", "1.0", "CL", cmdline.c_str(), nullptr);
         fp_ = sam_open(path.c_str(), "wb");
         if (!fp_) throw std::runtime_error("cannot open " + path);
         if (tp && tp->pool) hts_set_opt(fp_, HTS_OPT_THREAD_POOL, tp);
@@ -705,11 +720,26 @@ int main(int argc, char** argv) {
             if (b.size() < 4 || b.compare(b.size() - 4, 4, ".bam") != 0)
                 throw std::runtime_error("Positional args must be paths to .bam files: " + b);
 
-        size_t rep_idx = (opt.modification == "pseU") ? 2 : 0;
-        if (rep_idx >= n) {
-            std::fprintf(stderr, "WARNING: representative index %zu >= number of bams; using 0\n", rep_idx);
-            rep_idx = 0;
+        // ---- representative BAM (source of the read records written to the output BAM) ----
+        size_t rep_idx;
+        if (opt.rep_index >= 0) {
+            // explicitly requested by the user -> must be valid, no silent fallback
+            rep_idx = static_cast<size_t>(opt.rep_index);
+            if (rep_idx >= n)
+                throw std::runtime_error("--rep-index " + std::to_string(rep_idx) + " is out of range: " +
+                                         std::to_string(n) + " BAMs given (valid: 0.." +
+                                         std::to_string(n - 1) + ")");
+        } else {
+            // default behaviour: pseU -> 1, everything else -> 0
+            rep_idx = (opt.modification == "pseU") ? 1 : 0;
+            if (rep_idx >= n) {
+                std::fprintf(stderr, "WARNING: representative index %zu >= number of bams; using 0\n", rep_idx);
+                rep_idx = 0;
+            }
         }
+        if (write_bam)
+            std::printf("Representative reads for BAM output taken from input #%zu: %s\n",
+                        rep_idx, opt.bams[rep_idx].c_str());
 
         // ---- model ----
         std::unique_ptr<EnsembleModel> model;
