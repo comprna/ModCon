@@ -6,6 +6,10 @@
 // - aggregates per read/position: stack (XGBoost), mean, median, max, min
 // - writes TSV and/or BAM (representative read with rewritten MM/ML tags)
 //
+// MM/ML tags are parsed by an independent, spec-conformant parser (parse_mm_ml) instead of
+// htslib's bam_next_basemod(), which rejects valid forward-strand records containing empty
+// MM entries (e.g. "C+m.;" followed by another entry) as written by dorado.
+//
 // Build: see CMakeLists.txt / instructions. Define WITH_XGBOOST to enable --method stack.
 
 #include <htslib/faidx.h>
@@ -20,6 +24,7 @@
 #include <getopt.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -169,7 +174,7 @@ static Options parse_args(int argc, char** argv) {
 struct ModKey {
     char canon;            // canonical base as written in MM (read orientation)
     std::string code_str;  // MM code as text ("a", "17802", "m")
-    int code_val;          // htslib hts_base_mod.modified_base (char, or -ChEBI)
+    int code_val;          // htslib-style code (char, or -ChEBI); kept for reference
 };
 
 static ModKey get_mod_key(const std::string& m) {
@@ -234,34 +239,147 @@ static std::string contig_name(const sam_hdr_t* h, const bam1_t* b) {
 using PosProb = std::map<int64_t, double>;  // 1-based ref pos -> probability
 
 // --------------------------------------------------------------------------
+// Independent MM/ML parser (SAMtags spec)
+// - handles empty entries ("C+m.;"), multi-code entries ("C+mh?"), ChEBI codes ("T+17802?")
+// - validates skip counts against SEQ and the ML length (both strands)
+// Fills `calls` with (SEQ-coordinate query position, ML byte) for the target modification.
+// `any_calls` = read has at least one call of any modification (mirrors pysam/htslib).
+// Returns false (with `err`) if the tags are malformed or inconsistent with SEQ.
+// --------------------------------------------------------------------------
+struct ModStats {
+    long long parsed = 0;  // records whose MM/ML were parsed successfully
+    long long bad = 0;     // records with malformed/inconsistent MM/ML (treated as unmeasured)
+};
+
+static bool parse_mm_ml(const bam1_t* b, const std::string& seq, const ModKey& key,
+                        std::vector<std::pair<int, int>>& calls, bool& any_calls, std::string& err) {
+    calls.clear();
+    any_calls = false;
+
+    const uint8_t* mmp = bam_aux_get(b, "MM");
+    if (!mmp) mmp = bam_aux_get(b, "Mm");
+    const uint8_t* mlp = bam_aux_get(b, "ML");
+    if (!mlp) mlp = bam_aux_get(b, "Ml");
+    if (!mmp) return true;  // no modification tags -> no calls
+
+    const char* p = bam_aux2Z(mmp);
+    if (!p) { err = "MM is not of type Z"; return false; }
+
+    uint32_t ml_len = 0;
+    if (mlp) {
+        if (mlp[0] != 'B' || mlp[1] != 'C') { err = "ML is not of type B:C"; return false; }
+        ml_len = bam_auxB_len(mlp);
+    }
+
+    const int32_t lq = static_cast<int32_t>(seq.size());
+    const bool rev = bam_is_rev(b);
+
+    // Positions (SEQ coordinates) of a base, listed in ORIGINAL read orientation, i.e. the
+    // order in which MM skip counts walk the read. Built lazily once per base.
+    std::unordered_map<char, std::vector<int32_t>> occ_cache;
+    auto occurrences = [&](char want) -> const std::vector<int32_t>& {
+        auto it = occ_cache.find(want);
+        if (it != occ_cache.end()) return it->second;
+        std::vector<int32_t> v;
+        for (int32_t k = 0; k < lq; ++k) {
+            const int32_t i = rev ? lq - 1 - k : k;
+            const char ob = rev ? complement(seq[i]) : seq[i];
+            if (want == 'N' || ob == want) v.push_back(i);
+        }
+        return occ_cache.emplace(want, std::move(v)).first->second;
+    };
+
+    uint32_t ml_off = 0;                        // first ML index of the current entry
+    std::vector<std::pair<int, uint32_t>> tgt;  // (query pos, ML index) of target calls
+
+    while (*p) {
+        // ---- entry header: <base><strand><codes>[?.] ----
+        const char canon = *p++;
+        if (*p != '+' && *p != '-') { err = "bad strand character in MM"; return false; }
+        const char strand = *p++;
+
+        std::vector<std::string> codes;
+        if (std::isdigit(static_cast<unsigned char>(*p))) {  // ChEBI id: exactly one per entry
+            const char* s = p;
+            while (std::isdigit(static_cast<unsigned char>(*p))) ++p;
+            codes.emplace_back(s, p);
+        } else {                                              // one or more single-letter codes
+            while (std::isalpha(static_cast<unsigned char>(*p))) codes.emplace_back(1, *p++);
+        }
+        if (codes.empty()) { err = "missing modification code in MM"; return false; }
+        if (*p == '?' || *p == '.') ++p;  // optional mode flag
+
+        int code_idx = -1;
+        for (size_t c = 0; c < codes.size(); ++c)
+            if (codes[c] == key.code_str) code_idx = static_cast<int>(c);
+        const bool is_target = (strand == '+' && canon == key.canon && code_idx >= 0);
+
+        // ---- skip counts (may be absent -> entry with zero calls, e.g. "C+m.;") ----
+        const char want = (canon == 'N') ? 'N' : (strand == '+' ? canon : complement(canon));
+        const std::vector<int32_t>& occ = occurrences(want);
+
+        size_t idx = 0;
+        uint32_t ncalls = 0;
+        while (*p == ',') {
+            ++p;
+            char* end = nullptr;
+            const long d = std::strtol(p, &end, 10);
+            if (end == p || d < 0) { err = "bad skip count in MM"; return false; }
+            p = end;
+            // first call: skip d bases; later calls: skip d bases after the previous call
+            idx += static_cast<size_t>(d) + (ncalls ? 1 : 0);
+            if (idx >= occ.size()) {
+                err = "MM entry " + std::string(1, canon) + strand + codes[0] + " refers to base " +
+                      std::to_string(idx + 1) + " but read has only " + std::to_string(occ.size()) +
+                      " '" + std::string(1, want) + "'";
+                return false;
+            }
+            if (is_target)
+                tgt.emplace_back(occ[idx], ml_off + ncalls * static_cast<uint32_t>(codes.size()) +
+                                               static_cast<uint32_t>(code_idx));
+            ++ncalls;
+        }
+
+        if (*p == ';') ++p;
+        else if (*p) { err = "MM entry not terminated by ';'"; return false; }
+
+        if (ncalls) any_calls = true;
+        ml_off += ncalls * static_cast<uint32_t>(codes.size());  // ML values interleaved per call
+    }
+
+    if (ml_off > ml_len) {
+        err = "ML has " + std::to_string(ml_len) + " values but MM needs " + std::to_string(ml_off);
+        return false;
+    }
+    calls.reserve(tgt.size());
+    for (const auto& t : tgt)
+        calls.emplace_back(t.first, static_cast<int>(bam_auxB2i(mlp, t.second)));
+    return true;
+}
+
+// --------------------------------------------------------------------------
 // extract_mod_calls
 // --------------------------------------------------------------------------
-static PosProb extract_mod_calls(bam1_t* b, const sam_hdr_t* hdr, const ModKey& key,
-                                 faidx_t* fai, hts_base_mod_state* st) {
+static PosProb extract_mod_calls(const bam1_t* b, const sam_hdr_t* hdr, const ModKey& key,
+                                 faidx_t* fai, const std::string& label, ModStats& stats) {
     PosProb out;
-    if (b->core.l_qseq <= 0) return out;           // no SEQ stored
-    if (bam_parse_basemod(b, st) < 0) return out;  // malformed / missing MM/ML -> treat as no mods
+    if (b->core.l_qseq <= 0) return out;  // no SEQ stored (e.g. secondary)
 
-    // Collect explicit calls (same set pysam's read.modified_bases exposes)
+    const std::string seq = query_seq(b);
     std::vector<std::pair<int, int>> calls;  // (query pos, ML byte)
     bool any_mods = false;
-    hts_base_mod mods[16];
-    int pos = 0, n;
-    while ((n = bam_next_basemod(b, st, mods, 16, &pos)) > 0) {
-        any_mods = true;
-        const int m = std::min(n, 16);
-        for (int j = 0; j < m; ++j) {
-            if (mods[j].canonical_base == key.canon && mods[j].modified_base == key.code_val &&
-                mods[j].qual >= 0)
-                calls.emplace_back(pos, mods[j].qual);
-        }
+    std::string err;
+    if (!parse_mm_ml(b, seq, key, calls, any_mods, err)) {
+        if (++stats.bad <= 20)  // don't flood stderr
+            std::fprintf(stderr, "BADMOD\t%s\t%s\tflag=%d\tlen=%d\t%s\n", label.c_str(),
+                         bam_get_qname(b), b->core.flag, b->core.l_qseq, err.c_str());
+        return out;
     }
-    if (n < 0) return out;  // parse error -> no calls
+    ++stats.parsed;
     if (!any_mods) return out;  // Python: "if not mods: return {}"
 
     std::vector<int64_t> rp;
     query_ref_positions(b, rp);
-    const std::string seq = query_seq(b);
     const bool rev = bam_is_rev(b);
 
     // Every target-base position starts at 0 (Python: None -> 0 afterwards)
@@ -272,7 +390,7 @@ static PosProb extract_mod_calls(bam1_t* b, const sam_hdr_t* hdr, const ModKey& 
     for (const auto& c : calls) {
         if (c.first < 0 || static_cast<size_t>(c.first) >= rp.size()) continue;
         const int64_t r = rp[c.first];
-        if (r < 0) continue;
+        if (r < 0) continue;  // soft clip / insertion
         out[r + 1] = c.second / 255.0;
     }
 
@@ -573,6 +691,9 @@ static bool adjust_mod_tags(bam1_t* b, const std::map<int64_t, double>& agg, con
         throw std::runtime_error("failed to set MM tag");
     if (bam_aux_update_array(b, "ML", 'C', static_cast<uint32_t>(ml.size()), ml.data()) < 0)
         throw std::runtime_error("failed to set ML tag");
+    // keep an existing MN tag (sequence length MM refers to) consistent with the new MM
+    if (bam_aux_get(b, "MN") && bam_aux_update_int(b, "MN", b->core.l_qseq) < 0)
+        throw std::runtime_error("failed to set MN tag");
     return true;
 }
 
@@ -776,9 +897,9 @@ int main(int argc, char** argv) {
         std::vector<samFile*> in(n, nullptr);
         std::vector<sam_hdr_t*> hdrs(n, nullptr);
         std::vector<bam1_t*> cur(n, nullptr);
-        std::vector<hts_base_mod_state*> states(n, nullptr);
         std::vector<std::string> last_name(n);
         std::vector<bool> alive(n, false);
+        std::vector<ModStats> modstats(n);
         for (size_t i = 0; i < n; ++i) {
             in[i] = sam_open(opt.bams[i].c_str(), "r");
             if (!in[i]) throw std::runtime_error("cannot open " + opt.bams[i]);
@@ -786,8 +907,7 @@ int main(int argc, char** argv) {
             hdrs[i] = sam_hdr_read(in[i]);
             if (!hdrs[i]) throw std::runtime_error("cannot read header of " + opt.bams[i]);
             cur[i] = bam_init1();
-            states[i] = hts_base_mod_state_alloc();
-            if (!cur[i] || !states[i]) throw std::runtime_error("out of memory");
+            if (!cur[i]) throw std::runtime_error("out of memory");
         }
 
         // ---- outputs ----
@@ -845,7 +965,7 @@ int main(int argc, char** argv) {
                 std::printf("Processed matched reads: %lld in %.3f minutes.\n", matched_reads, minutes_since(t0));
 
             for (size_t i = 0; i < n; ++i) {
-                per[i] = extract_mod_calls(cur[i], hdrs[i], key, fai, states[i]);
+                per[i] = extract_mod_calls(cur[i], hdrs[i], key, fai, opt.bams[i], modstats[i]);
                 chrs[i] = contig_name(hdrs[i], cur[i]);
             }
             Matched m = get_matched_mod_data(per, chrs);
@@ -878,11 +998,15 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < n; ++i) alive[i] = advance(i);
         }
 
+        // ---- MM/ML parsing summary ----
+        for (size_t i = 0; i < n; ++i)
+            std::fprintf(stderr, "MM/ML parsing %s: %lld ok, %lld malformed (treated as unmeasured)\n",
+                         opt.bams[i].c_str(), modstats[i].parsed, modstats[i].bad);
+
         // ---- cleanup ----
         tsv.reset();
         bamw.reset();
         for (size_t i = 0; i < n; ++i) {
-            hts_base_mod_state_free(states[i]);
             bam_destroy1(cur[i]);
             sam_hdr_destroy(hdrs[i]);
             sam_close(in[i]);
