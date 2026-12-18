@@ -16,9 +16,9 @@ bash run_demo.sh
 
 
 ## Sort input BAM files
-BAM files should contain modification calls in MM and ML tags
-Input BAMs must be sorted by read name in lexicographic order:
+Input BAMs must be sorted by read name in lexicographic order
 ```
+# samtools >= 1.19
 samtools sort -N reads.bam > reads.name-sorted.bam
 ```
 
