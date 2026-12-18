@@ -2,12 +2,12 @@
 Read-level consensus of RNA modification callers
 
 ### Quick start
+Clone ModCon repo:
 ```
-#Clone ModCon repo:
 git clone https://github.com/comprna/ModCon.git
 ```
-Compiled linux binary is available from releases page:
-...
+Compiled linux binary is available from /bin and releases page:
+
 
 
 ## Sort input BAM files
