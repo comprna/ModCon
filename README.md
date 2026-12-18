@@ -1,13 +1,18 @@
 # ModCon
-Read-level consensus of RNA modification callers
+Integration and consensus of modification calls from multiple mod.BAM files aligned to the same reference positions.
 
-### Quick start
+## Quick start
 Clone ModCon repo:
 ```
 git clone https://github.com/comprna/ModCon.git
 ```
-Compiled linux binary is available from /bin and releases page:
+Run on a demo dataset:
+```
+cd demo/
+bash run_demo.sh
+```
 
+* Compiled binary (linux x86_64) is ready from /bin and releases page.
 
 
 ## Sort input BAM files
@@ -18,8 +23,7 @@ samtools sort -N reads.bam > reads.name-sorted.bam
 ```
 
 ## Integrate modification calls from different callers
-Aggregation and consensus of modification calls from multiple mod.BAM files aligned to the same reference positions.
-Consensus approaches supported: majority voting / stacking. 
+
 ```
 Usage: ModCon [options] -o PREFIX -m MOD -f REF.fa in1.bam in2.bam [...]
 
